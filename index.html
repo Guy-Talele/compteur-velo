@@ -238,6 +238,10 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
 .msg { margin-top: 8px; font-size: .9rem; line-height: 1.4; color: var(--muted); }
 .msg[data-tone="ok"] { color: var(--ok); }
 .msg[data-tone="bad"] { color: var(--bad); }
+.diag { margin: 0 0 12px; padding: 10px 12px; border-radius: 12px; background: var(--bg); display: grid; gap: 5px; font-size: .9rem; line-height: 1.35; }
+.diag div { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+.diag dt { color: var(--muted); flex: none; }
+.diag dd { margin: 0; text-align: right; font-weight: 500; overflow-wrap: anywhere; }
 .link-btn { padding: 0; border: 0; background: none; text-decoration: underline; cursor: pointer; font-size: .9rem; color: var(--ink); }
 .dlg-actions { display: flex; justify-content: flex-end; margin-top: 4px; }
 
@@ -356,7 +360,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
 
   <div class="set">
     <h3>Calibrer le capteur</h3>
-    <p>Fixez le téléphone sur le guidon, posez le vélo sur un sol bien plat et immobile, puis lancez la calibration. À refaire si vous changez la position du téléphone.</p>
+    <p>Fixez le téléphone sur le guidon, guidon bien droit. Posez le vélo sur un sol plat et tenez-le bien vertical (pas appuyé sur sa béquille), immobile, puis lancez la calibration. À refaire si vous changez la position du téléphone.</p>
     <div class="row">
       <button class="btn small" id="calibBtn" type="button">Calibrer à plat</button>
       <span class="msg" id="calibMsg">Pas encore calibré</span>
@@ -377,6 +381,13 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     <label class="check"><input type="checkbox" id="autoPauseChk"><span>Pause automatique aux arrêts (le temps affiché est alors le temps de roulage)</span></label>
     <label class="check"><input type="checkbox" id="invertChk"><span>Inverser le sens de la pente (si une montée s’affiche en descente)</span></label>
     <label class="check"><input type="checkbox" id="wakeChk"><span>Garder l’écran allumé pendant la sortie</span></label>
+  </div>
+
+  <div class="set">
+    <h3>Diagnostic GPS</h3>
+    <p>Si la position n’arrive pas, lancez le test à l’extérieur et laissez cette fenêtre ouverte une minute. L’appli relance la recherche toute seule en cas d’échec.</p>
+    <dl class="diag" id="diag"></dl>
+    <div class="row"><button class="btn small" id="gpsTestBtn" type="button">Tester le GPS</button></div>
   </div>
 
   <div class="dlg-actions"><button class="btn small primary" id="closeSettings" type="button">Fermer</button></div>
@@ -402,6 +413,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     startBtn: $('startBtn'), finishBtn: $('finishBtn'), settingsBtn: $('settingsBtn'), historyBtn: $('historyBtn'), toast: $('toast'),
     dlg: $('settings'), calibBtn: $('calibBtn'), calibMsg: $('calibMsg'), invertChk: $('invertChk'), wakeChk: $('wakeChk'),
     autoPauseChk: $('autoPauseChk'), altInput: $('altInput'), altApply: $('altApply'), altMsg: $('altMsg'), closeSettings: $('closeSettings'),
+    diag: $('diag'), gpsTestBtn: $('gpsTestBtn'),
     histDlg: $('history'), histSum: $('histSum'), histMsg: $('histMsg'), rideList: $('rideList'), closeHistory: $('closeHistory')
   };
 
@@ -429,7 +441,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     odo: 0, altTrack: [], gpsSlope: null, gpsSlopeWall: 0,
     altS: null, altRef: null,
     aLong: 0, aWall: 0, vPrev: null,
-    sensor: 'unknown', f: null, lastMotionT: 0, calib: null, sensorSlope: null,
+    sensor: 'unknown', f: null, lastMotionT: 0, calib: null, sensorSlope: null, yawRate: 0, holdUntil: 0,
     track: { segments: [] }, needNewSeg: true, trackDirty: false,
     prefs: { source: 'auto', invert: false, wake: true, autoPause: true, altOffset: 0 }
   };
@@ -453,7 +465,12 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     }
   }
   Object.assign(S.prefs, store.get('velo.prefs') || {});
-  S.calib = store.get('velo.calib');
+  // Calibration en 3D (version 3) : l’ancienne ne suffit plus, il faut recalibrer une fois
+  const validCalib = c => !!(c && Array.isArray(c.up) && Array.isArray(c.fw) && c.up.length === 3 && c.fw.length === 3 &&
+    c.up.concat(c.fw).every(Number.isFinite));
+  S.calib = store.get('velo.calib2');
+  if (!validCalib(S.calib)) S.calib = null;
+  const oldCalib = !S.calib && !!store.get('velo.calib');
 
   function persist() {
     store.set('velo.session', {
@@ -551,30 +568,122 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
   }
   el.toast.addEventListener('click', () => el.toast.classList.remove('show'));
 
-  // ---------- GPS : vitesse, distance, altitude ----------
-  let watchId = null;
+  // ---------- GPS : acquisition robuste ----------
+  // Dans l’appli Android, la position passe par le relais de localisation de l’appli. Ce relais
+  // s’arrête parfois pour de bon (« position indisponible ») ou ne livre qu’une seule position.
+  // On relance donc la demande automatiquement, et on passe en interrogation répétée si besoin.
+  const GPS_OPTS = { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 };
+  const D = { fixes: 0, errors: { 1: 0, 2: 0, 3: 0 }, lastErr: null, lastErrAt: 0, restarts: 0,
+              mode: 'watch', searchStart: 0, coarseCount: 0, perm: null };
+  let gpsWanted = false, watchId = null, watchFixes = 0, watchStart = 0, gpsTimer = null, gen = 0,
+      pollIssuedAt = 0, singleFixRuns = 0;
+
   function startGps() {
     if (!('geolocation' in navigator)) { S.gps = 'unsupported'; return; }
-    if (watchId !== null) return;
+    gpsWanted = true;
+    if (watchId !== null || gpsTimer !== null || pollIssuedAt) return;
     S.gps = 'searching';
-    try {
-      watchId = navigator.geolocation.watchPosition(onPos, onPosErr, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
-    } catch (e) { S.gps = 'denied'; }
+    D.searchStart = Date.now();
+    openGps();
   }
-  function stopGps() {
+
+  function openGps() {
+    clearTimeout(gpsTimer); gpsTimer = null;
+    if (!gpsWanted) return;
+    const g = ++gen;
+    if (D.mode === 'poll') { pollGps(g); return; }
+    watchFixes = 0; watchStart = Date.now();
+    try {
+      watchId = navigator.geolocation.watchPosition(
+        p => { if (g !== gen) return; watchFixes++; onPos(p); },
+        e => { if (g !== gen) return; onGpsErr(e); },
+        GPS_OPTS);
+    } catch (e) { onGpsErr({ code: 2, message: String((e && e.message) || e) }); }
+  }
+
+  // Interrogation répétée : une demande de position après l’autre, environ une par seconde
+  function pollGps(g) {
+    const issued = Date.now();
+    pollIssuedAt = issued;
+    try {
+      navigator.geolocation.getCurrentPosition(
+        p => {
+          if (g !== gen) return;
+          pollIssuedAt = 0;
+          onPos(p);
+          if (gpsWanted && gpsTimer === null) gpsTimer = setTimeout(openGps, Math.max(0, 900 - (Date.now() - issued)));
+        },
+        e => { if (g !== gen) return; pollIssuedAt = 0; onGpsErr(e); },
+        GPS_OPTS);
+    } catch (e) { pollIssuedAt = 0; onGpsErr({ code: 2, message: String((e && e.message) || e) }); }
+  }
+
+  function closeGps() {
+    gen++;
     if (watchId !== null) { try { navigator.geolocation.clearWatch(watchId); } catch (e) {} watchId = null; }
+    clearTimeout(gpsTimer); gpsTimer = null;
+    pollIssuedAt = 0;
+  }
+
+  function restartGps(delay, why) {
+    closeGps();
+    if (!gpsWanted) return;
+    D.restarts++;
+    D.lastRestart = why;
+    gpsTimer = setTimeout(openGps, delay);
+  }
+
+  function stopGps() {
+    gpsWanted = false;
+    closeGps();
     if (S.gps !== 'denied' && S.gps !== 'unsupported') S.gps = 'off';
     S.speed = null; S.lastFix = null; S.lastFixRun = false; S.vPrev = null;
     S.altS = null; S.altRef = null; S.altTrack = [];
   }
-  function onPosErr(err) {
-    if (err && err.code === 1) {
+
+  function onGpsErr(err) {
+    const code = (err && err.code) || 2;
+    D.errors[code] = (D.errors[code] || 0) + 1;
+    D.lastErr = { code, message: (err && err.message) || '' };
+    D.lastErrAt = Date.now();
+    if (code === 1) {
+      gpsWanted = false;
+      closeGps();
       S.gps = 'denied';
-      if (watchId !== null) { try { navigator.geolocation.clearWatch(watchId); } catch (e) {} watchId = null; }
-    } else if (S.gps !== 'ok' && S.gps !== 'weak') {
-      S.gps = 'searching';
+      if (S.running) { S.running = false; S.needNewSeg = true; persist(); releaseWake(); }
+      render();
+      return;
     }
+    if (S.gps !== 'ok' && S.gps !== 'weak') S.gps = 'searching';
+    // « Position indisponible » : le relais s’est arrêté, on le relance après un court délai
+    restartGps(code === 2 ? 1500 : 300, code === 2 ? 'position indisponible' : 'délai dépassé');
     render();
+  }
+
+  // Chien de garde, appelé deux fois par seconde
+  function watchdogGps() {
+    if (!gpsWanted || gpsTimer !== null) return;
+    const now = Date.now();
+    if (D.mode === 'watch' && watchId !== null) {
+      if (watchFixes === 0 && now - watchStart > 20000) {
+        restartGps(0, 'aucune position reçue');
+      } else if (watchFixes > 0 && now - S.lastFixWall > 6000) {
+        singleFixRuns = watchFixes === 1 ? singleFixRuns + 1 : 0;
+        if (singleFixRuns >= 2) { D.mode = 'poll'; singleFixRuns = 0; }
+        restartGps(0, 'flux de positions interrompu');
+      }
+    } else if (D.mode === 'poll' && pollIssuedAt && now - pollIssuedAt > 25000) {
+      restartGps(0, 'demande sans réponse');
+    }
+  }
+
+  if (navigator.permissions && navigator.permissions.query) {
+    try {
+      navigator.permissions.query({ name: 'geolocation' }).then(st => {
+        D.perm = st.state;
+        st.onchange = () => { D.perm = st.state; };
+      }).catch(() => {});
+    } catch (e) {}
   }
 
   function haversine(a, b) {
@@ -630,6 +739,8 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
 
   function onPos(p) {
     const c = p.coords, t = p.timestamp || Date.now();
+    D.fixes++;
+    D.coarseCount = c.accuracy > 200 ? D.coarseCount + 1 : 0;
     S.accuracy = c.accuracy;
     S.gps = c.accuracy <= MAX_ACC ? 'ok' : 'weak';
     S.lastFixWall = Date.now();
@@ -721,15 +832,25 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     return Promise.resolve();
   }
 
-  const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
+  // Petits outils de calcul sur des vecteurs à 3 composantes
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const vlen = a => Math.sqrt(dot(a, a));
+  const vscale = (a, k) => [a[0] * k, a[1] * k, a[2] * k];
+  const vsub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const vunit = a => vscale(a, 1 / (vlen(a) || 1));
+  const IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const TURN_RATE = 25;          // °/s : au-delà, virage serré, la pente affichée est maintenue
   let lastSlopeRender = 0;
 
+  // La pente est l’angle de la pesanteur dans le plan « avant du vélo / verticale du vélo ».
+  // La composante latérale (vélo penché, danseuse, virage) est ignorée.
   function onMotion(e) {
     const g = e.accelerationIncludingGravity;
     if (!g || g.x == null || g.y == null || g.z == null) return;
     S.sensor = 'ok';
     const now = performance.now();
-    const v = [g.x, g.y, g.z];
+    const sg = IOS ? -1 : 1;                     // iOS donne les valeurs avec le signe opposé
+    const v = [sg * g.x, sg * g.y, sg * g.z];
     if (calibrating) calibSamples.push(v);
     if (!S.f) { S.f = v.slice(); S.lastMotionT = now; return; }
     const dt = Math.min(0.2, Math.max(0.001, (now - S.lastMotionT) / 1000));
@@ -739,13 +860,25 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
 
     const c = S.calib;
     if (c) {
-      const phi = c.plane === 'yz' ? Math.atan2(S.f[2], S.f[1]) : Math.atan2(S.f[2], S.f[0]);
-      let th = wrap(phi - c.phi0) * c.sign * (S.prefs.invert ? -1 : 1);
-      const aL = (Date.now() - S.aWall < 3000) ? S.aLong : 0;
-      th -= Math.atan(aL / G);
-      const pct = Math.max(-40, Math.min(40, Math.tan(th) * 100));
-      const k2 = dt / (1.0 + dt);
-      S.sensorSlope = S.sensorSlope == null ? pct : S.sensorSlope + k2 * (pct - S.sensorSlope);
+      // Vitesse de rotation autour de la verticale du vélo : virage serré si elle est élevée
+      const r = e.rotationRate;
+      if (r && Number.isFinite(r.alpha) && Number.isFinite(r.beta) && Number.isFinite(r.gamma)) {
+        const yaw = dot([r.beta, r.gamma, r.alpha], c.up);
+        S.yawRate += (dt / (0.25 + dt)) * (yaw - S.yawRate);
+        if (Math.abs(S.yawRate) > TURN_RATE) S.holdUntil = now + 800;
+      }
+      if (now >= S.holdUntil) {
+        // Part de la pesanteur dirigée vers l’avant du vélo, rapportée à la pesanteur totale :
+        // juste même vélo penché, car la composante latérale ne compte que dans le total
+        const n = vlen(S.f);
+        if (n < 3) return;
+        let th = Math.asin(Math.max(-1, Math.min(1, dot(S.f, c.fw) / n))) * (S.prefs.invert ? -1 : 1);
+        const aL = (Date.now() - S.aWall < 3000) ? S.aLong : 0;
+        th -= Math.atan(aL / G);               // retire l’effet des accélérations et freinages
+        const pct = Math.max(-40, Math.min(40, Math.tan(th) * 100));
+        const k2 = dt / (1.0 + dt);
+        S.sensorSlope = S.sensorSlope == null ? pct : S.sensorSlope + k2 * (pct - S.sensorSlope);
+      }
     }
     if (now - lastSlopeRender > 200) { lastSlopeRender = now; render(); }
   }
@@ -755,7 +888,14 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
       : (typeof window.orientation === 'number' ? window.orientation : 0);
     return ((a % 360) + 360) % 360;
   }
-  const isIOS = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  // Direction du haut de l’écran, dans les axes du téléphone
+  function topAxis() {
+    const a = screenAngle();
+    if (a === 90) return [1, 0, 0];
+    if (a === 270) return [-1, 0, 0];
+    if (a === 180) return [0, -1, 0];
+    return [0, 1, 0];
+  }
 
   function setMsg(node, text, tone) { node.textContent = text; node.dataset.tone = tone || ''; }
 
@@ -779,19 +919,20 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     for (const v of calibSamples) for (let i = 0; i < 3; i++) ss += (v[i] - m[i]) ** 2;
     if (Math.sqrt(ss / n) > 0.8) { setMsg(el.calibMsg, 'Le téléphone a bougé pendant la mesure. Recommencez, vélo immobile.', 'bad'); return; }
 
-    const ax = Math.abs(m[0]), ay = Math.abs(m[1]), ang = screenAngle();
-    let plane;
-    if (Math.max(ax, ay) < 1.5) plane = (ang === 90 || ang === 270) ? 'xz' : 'yz';
-    else plane = ax < ay ? 'yz' : 'xz';
-    let sign = -1;
-    if (plane === 'xz') {
-      if (ang === 270) sign = 1;
-      else if (ang !== 90) sign = (isIOS() ? m[0] < 0 : m[0] > 0) ? -1 : 1;
-    }
-    const phi0 = plane === 'yz' ? Math.atan2(m[2], m[1]) : Math.atan2(m[2], m[0]);
-    S.calib = { plane, phi0, sign, at: Date.now() };
-    S.f = m.slice(); S.sensorSlope = 0;
-    store.set('velo.calib', S.calib);
+    if (vlen(m) < 7) { setMsg(el.calibMsg, 'Mesure du capteur anormale. Recommencez, vélo immobile.', 'bad'); return; }
+
+    // Verticale du vélo = direction de la pesanteur mesurée, vélo droit et à plat
+    const up = vunit(m);
+    const horiz = a => vsub(a, vscale(up, dot(a, up)));
+    // Avant du vélo = dos du téléphone (l’écran regarde le cycliste), ramené à l’horizontale.
+    // Si le téléphone est presque à plat, on prend le haut de l’écran.
+    let fw = horiz([0, 0, -1]);
+    if (vlen(fw) < 0.3) fw = horiz(topAxis());
+    fw = vunit(fw);
+    S.calib = { v: 3, up, fw, at: Date.now() };
+    S.f = m.slice(); S.sensorSlope = 0; S.yawRate = 0; S.holdUntil = 0;
+    store.set('velo.calib2', S.calib);
+    try { localStorage.removeItem('velo.calib'); } catch (e) {}
     showCalibState();
     render();
   }
@@ -803,6 +944,8 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
         d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }), 'ok');
     } else if (S.sensor === 'none') {
       setMsg(el.calibMsg, 'Capteur de mouvement non détecté pour l’instant.');
+    } else if (oldCalib) {
+      setMsg(el.calibMsg, 'Nouvelle méthode de calcul\u00A0: recalibrez une fois.', 'bad');
     } else {
       setMsg(el.calibMsg, 'Pas encore calibré');
     }
@@ -813,13 +956,15 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     const sensorReady = S.sensor === 'ok' && S.calib && S.sensorSlope != null;
     const gpsReady = S.gpsSlope != null && Date.now() - S.gpsSlopeWall < 30000;
     const sensorHint = S.sensor === 'none' ? 'Capteur de mouvement indisponible ici. Choisissez l’altitude GPS dans les réglages.'
+      : oldCalib ? 'Nouvelle méthode, plus stable en virage\u00A0: recalibrez le capteur dans les réglages.'
       : 'Calibrez le capteur à plat dans les réglages.';
+    const sensorSrc = performance.now() < S.holdUntil ? 'Capteur du téléphone, valeur maintenue en virage' : 'Capteur du téléphone';
     const gpsHint = 'Roulez quelques dizaines de mètres pour l’estimation par l’altitude GPS.';
-    if (src === 'sensor') return sensorReady ? { v: S.sensorSlope, src: 'Capteur du téléphone' } : { v: null, hint: sensorHint };
+    if (src === 'sensor') return sensorReady ? { v: S.sensorSlope, src: sensorSrc } : { v: null, hint: sensorHint };
     if (src === 'gps') return gpsReady ? { v: S.gpsSlope, src: 'Altitude GPS (moyenne sur 80 m)' } : { v: null, hint: gpsHint };
-    if (sensorReady) return { v: S.sensorSlope, src: 'Capteur du téléphone' };
+    if (sensorReady) return { v: S.sensorSlope, src: sensorSrc };
     if (gpsReady) return { v: S.gpsSlope, src: 'Altitude GPS (moyenne sur 80 m)' };
-    return { v: null, hint: S.sensor === 'none' ? gpsHint : 'Calibrez le capteur dans les réglages, ou roulez un peu pour l’estimation par GPS.' };
+    return { v: null, hint: S.sensor === 'none' ? gpsHint : oldCalib ? sensorHint : 'Calibrez le capteur dans les réglages, ou roulez un peu pour l’estimation par GPS.' };
   }
 
   function category(p) {
@@ -903,13 +1048,21 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     el.gpsText.textContent = texts[S.gps];
 
     if (S.gps === 'denied') {
-      setNotice('denied', 'La localisation est refusée. Autorisez-la dans les paramètres Android de l’appli (Autorisations, Position), puis appuyez de nouveau sur Démarrer.', 'bad');
+      setNotice('denied', 'La localisation est refusée. Autorisez-la dans les paramètres Android de l’appli (Autorisations, Position), puis appuyez sur ' + (S.elapsedMs > 0 ? 'Reprendre.' : 'Démarrer.'), 'bad');
     } else if (S.gps === 'unsupported') {
       setNotice('unsupported', 'Cet appareil ne donne pas accès au GPS.', 'bad');
     } else if (S.gps === 'off') {
       setNotice('off' + (S.elapsedMs > 0), S.elapsedMs > 0 ? 'Sortie en pause. Appuyez sur Reprendre pour relancer le GPS.' : 'Appuyez sur Démarrer pour lancer le GPS.', '');
     } else if (S.gps === 'searching' && !fresh) {
-      setNotice('searching', 'Recherche du signal… Restez à découvert, la première position peut prendre une minute.', '');
+      const since = Date.now() - Math.max(D.searchStart, S.lastFixWall);
+      if (since > 45000) {
+        setNotice('searching-long', 'Toujours aucune position. L’appli relance la recherche toute seule. Vérifiez que la localisation du téléphone est activée, et consultez Réglages, Diagnostic GPS.', 'bad');
+      } else {
+        setNotice('searching', 'Recherche du signal… Restez à découvert, la première position peut prendre une minute.', '');
+      }
+    } else if (S.gps === 'weak' && D.coarseCount >= 3) {
+      setNotice('coarse' + Math.round((S.accuracy || 0) / 100),
+        'Position approximative seulement (±' + fmt0.format(Math.round(S.accuracy || 0)) + ' m). Activez « Utiliser la position exacte »\u00A0: Paramètres Android, Applications, Compteur, Autorisations, Position.', 'bad');
     } else if (autoPaused) {
       setNotice('auto', 'Pause automatique\u00A0: le chrono repart dès que vous roulez.', '');
     } else {
@@ -941,6 +1094,8 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     const now = performance.now(), dt = now - lastTick;
     lastTick = now;
     if ((S.gps === 'ok' || S.gps === 'weak') && Date.now() - S.lastFixWall > 10000) S.gps = 'searching';
+    watchdogGps();
+    if (el.dlg.open) renderDiag();
     if (S.running) {
       S.elapsedMs += dt;
       const fresh = S.speed != null && Date.now() - S.lastSpeedWall < 6000;
@@ -1174,6 +1329,47 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     render();
   });
 
+  const ERR_LABEL = { 1: 'accès refusé', 2: 'position indisponible', 3: 'délai dépassé' };
+  const PERM_LABEL = { granted: 'accordée', prompt: 'à demander', denied: 'refusée' };
+  function renderDiag() {
+    const rows = [];
+    const add = (k, v) => rows.push([k, v]);
+    add('État', el.gpsText.textContent);
+    add('Positions reçues', fmt0.format(D.fixes));
+    if (S.accuracy != null) add('Dernière précision', '±' + fmt0.format(Math.round(S.accuracy)) + ' m');
+    if (S.lastFixWall) add('Dernière position', 'il y a ' + fmtDur(Date.now() - S.lastFixWall));
+    add('Méthode', D.mode === 'poll' ? 'interrogation répétée' : 'suivi continu');
+    add('Relances automatiques', fmt0.format(D.restarts));
+    const nErr = (D.errors[1] || 0) + (D.errors[2] || 0) + (D.errors[3] || 0);
+    if (D.lastErr) {
+      add('Erreurs', fmt0.format(nErr) + ' (indisp.\u00A0' + (D.errors[2] || 0) + ', délai\u00A0' + (D.errors[3] || 0) + ', refus\u00A0' + (D.errors[1] || 0) + ')');
+      add('Dernière erreur', 'code ' + D.lastErr.code + ', ' + (ERR_LABEL[D.lastErr.code] || '?') +
+        (D.lastErr.message ? ' (' + D.lastErr.message + ')' : '') + ', il y a ' + fmtDur(Date.now() - D.lastErrAt));
+    } else {
+      add('Erreurs', 'aucune');
+    }
+    add('Autorisation du site', D.perm ? (PERM_LABEL[D.perm] || D.perm) : 'inconnue');
+    el.diag.textContent = '';
+    for (const [k, v] of rows) {
+      const box = document.createElement('div');
+      const dt = document.createElement('dt'); dt.textContent = k;
+      const dd = document.createElement('dd'); dd.textContent = v;
+      box.append(dt, dd); el.diag.appendChild(box);
+    }
+    el.gpsTestBtn.disabled = S.running;
+    el.gpsTestBtn.textContent = S.running ? 'GPS en marche (sortie en cours)' : (gpsWanted ? 'Arrêter le GPS' : 'Tester le GPS');
+  }
+  el.gpsTestBtn.addEventListener('click', () => {
+    if (S.running) return;
+    if (gpsWanted) {
+      stopGps();
+    } else {
+      D.fixes = 0; D.errors = { 1: 0, 2: 0, 3: 0 }; D.lastErr = null; D.restarts = 0; D.coarseCount = 0;
+      startGps();
+    }
+    render(); renderDiag();
+  });
+
   function syncSettings() {
     el.dlg.querySelectorAll('input[name="src"]').forEach(r => { r.checked = r.value === S.prefs.source; });
     el.invertChk.checked = !!S.prefs.invert;
@@ -1181,6 +1377,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     el.autoPauseChk.checked = !!S.prefs.autoPause;
     if (!calibrating) showCalibState();
     showAltState();
+    renderDiag();
   }
   el.settingsBtn.addEventListener('click', () => { syncSettings(); openDlg(el.dlg); });
   el.dlg.querySelectorAll('input[name="src"]').forEach(r => r.addEventListener('change', () => {
@@ -1196,7 +1393,10 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') { persist(); S.trackDirty = true; saveTrack(); }
-    else if (S.running) requestWake();
+    else {
+      if (S.running) requestWake();
+      if (gpsWanted) restartGps(300, 'retour à l’écran');
+    }
   });
   window.addEventListener('pagehide', () => { persist(); S.trackDirty = true; saveTrack(); });
 
