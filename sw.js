@@ -1,6 +1,6 @@
 // Compteur vélo : garde l'appli en mémoire pour qu'elle démarre même sans réseau.
 // Changez le numéro de version à chaque mise à jour des fichiers.
-const CACHE = 'compteur-velo-v5';
+const CACHE = 'compteur-velo-v6';
 const FILES = [
   './', 'index.html', 'manifest.json',
   'icon-192.png', 'icon-512.png', 'icon-maskable-512.png',

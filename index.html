@@ -414,6 +414,12 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
   </div>
 
   <div class="set">
+    <h3>Journal des mesures</h3>
+    <label class="check"><input type="checkbox" id="journalChk"><span>Enregistrer toutes les mesures pendant les sorties : GPS, capteur de mouvement (5 fois par seconde), pente et vitesse affichées</span></label>
+    <p>Pour la mise au point du compteur. Comptez environ 2 Mo par heure de sortie ; seules les 10 dernières sorties sont gardées. Récupérez le fichier dans Mes sorties, bouton « Données complètes ».</p>
+  </div>
+
+  <div class="set">
     <h3>Économie de batterie</h3>
     <label class="check"><input type="checkbox" id="ecoChk"><span>Mode économie : écran noir, affichage rafraîchi moins souvent, écran de veille noir pendant les arrêts</span></label>
     <label class="check"><input type="checkbox" id="ecoAutoChk"><span>Passer en mode économie tout seul quand la batterie descend à 20 %</span></label>
@@ -427,7 +433,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     <div class="row"><button class="btn small" id="gpsTestBtn" type="button">Tester le GPS</button></div>
   </div>
 
-  <p class="version">Compteur vélo, version 4 du 5 décembre 2026</p>
+  <p class="version">Compteur vélo, version 5 du 7 décembre 2026</p>
   <div class="dlg-actions"><button class="btn small primary" id="closeSettings" type="button">Fermer</button></div>
 </dialog>
 
@@ -488,7 +494,8 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     slWin: [], slLastPush: 0, slLastCheck: 0, slopeShown: null, slopePend: null, gpsWin: [], gpsSlopeShown: null,
     battStart: null,
     track: { segments: [] }, needNewSeg: true, trackDirty: false,
-    prefs: { source: 'auto', invert: false, wake: true, autoPause: true, altOffset: 0, eco: false, ecoAuto: true }
+    prefs: { source: 'auto', invert: false, wake: true, autoPause: true, altOffset: 0, eco: false, ecoAuto: true, journal: true },
+    lastPct: null
   };
 
   // ---------- Reprise de la sortie en cours ----------
@@ -602,6 +609,143 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     if (last && fix.t > last[0] && haversine({ lat: last[1], lon: last[2] }, fix) / ((fix.t - last[0]) / 1000) > 25) return;   // saut GPS
     seg.push([fix.t, Math.round(fix.lat * 1e6) / 1e6, Math.round(fix.lon * 1e6) / 1e6, fix.alt == null ? null : Math.round(fix.alt * 10) / 10]);
     S.trackDirty = true;
+  }
+
+  // ---------- Journal détaillé des mesures (mise au point) ----------
+  // Tout est rangé par morceaux de 10 s dans une base à part, sous l’identifiant de la sortie (son heure de départ).
+  const JR = { key: null, seq: 0, ready: null, gps: [], mot: [], ev: [], acc: null, lastMot: 0, autoPaused: false };
+  const jdb = {
+    db: null,
+    open() {
+      if (!this.db) {
+        this.db = new Promise((resolve, reject) => {
+          if (!('indexedDB' in window)) { reject(new Error('indisponible')); return; }
+          const r = indexedDB.open('compteur-velo-journal', 1);
+          r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains('chunks')) r.result.createObjectStore('chunks', { keyPath: 'id' }); };
+          r.onsuccess = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
+        });
+      }
+      return this.db;
+    },
+    range(key) { return IDBKeyRange.bound(key + '-', key + '-\uffff'); },
+    async run(mode, fn) {
+      const db = await this.open();
+      return new Promise((resolve, reject) => {
+        const t = db.transaction('chunks', mode);
+        const req = fn(t.objectStore('chunks'));
+        t.oncomplete = () => resolve(req ? req.result : undefined);
+        t.onerror = () => reject(t.error);
+        t.onabort = () => reject(t.error);
+      });
+    },
+    count(key) { return this.run('readonly', st => st.count(this.range(key))); },
+    getAll(key) { return this.run('readonly', st => st.getAll(this.range(key))); },
+    put(chunk) { return this.run('readwrite', st => st.put(chunk)); },
+    del(key) { return this.run('readwrite', st => st.delete(this.range(key))); },
+    keys() { return this.run('readonly', st => st.getAllKeys()); }
+  };
+  const jActive = () => S.prefs.journal !== false && S.running && !!S.rideStart;
+  const r1 = v => v == null || !isFinite(v) ? '' : Math.round(v * 10) / 10;
+  const r2 = v => v == null || !isFinite(v) ? '' : Math.round(v * 100) / 100;
+  function jStart() {
+    if (!jActive()) return;
+    if (JR.key !== S.rideStart) {
+      JR.key = S.rideStart; JR.seq = 0; JR.gps = []; JR.mot = []; JR.ev = []; JR.acc = null;
+      JR.ready = jdb.count(JR.key).then(n => { JR.seq = n || 0; }).catch(() => {});
+      // Dernières mesures sauvées à la fermeture de l’appli : on les remet dans le journal
+      const pend = store.get('velo.journalPending');
+      if (pend && pend.key === JR.key) { JR.gps = pend.gps || []; JR.mot = pend.mot || []; JR.ev = pend.ev || []; }
+      try { localStorage.removeItem('velo.journalPending'); } catch (e) {}
+    }
+    jEvent('appareil', navigator.userAgent);
+    jEvent('reglages', JSON.stringify(S.prefs));
+    jEvent('calibrage', S.calib ? JSON.stringify(S.calib) : 'aucun');
+    jEvent('batterie', battLevel() == null ? 'inconnue' : battLevel() + ' %' + (B.api && B.api.charging ? ' en charge' : ''));
+  }
+  function jEvent(type, detail) {
+    if (S.prefs.journal === false || !S.rideStart || JR.key !== S.rideStart) return;   // aussi pendant une pause
+    const d = detail == null ? '' : String(detail);
+    JR.ev.push((Date.now() - JR.key) + ',' + type + ',"' + d.replace(/"/g, '""') + '"');
+  }
+  function jGps(c, t, status) {
+    if (!jActive() || JR.key !== S.rideStart) return;
+    JR.gps.push([t - JR.key, Math.round(c.latitude * 1e6) / 1e6, Math.round(c.longitude * 1e6) / 1e6, r1(c.accuracy),
+      r1(c.altitude), r1(c.altitudeAccuracy), typeof c.speed === 'number' ? r2(c.speed * 3.6) : '', r1(c.heading), status,
+      S.speed == null ? '' : r2(S.speed * 3.6), r1(S.distance), r1(S.gpsSlope), r1(S.gpsSlopeShown), r1(S.altS), r1(S.gain)].join(','));
+  }
+  // Capteur : moyenne des mesures brutes sur 200 ms, plus l’intensité des vibrations
+  function jMotion(now, v, rr, hold) {
+    if (!jActive() || JR.key !== S.rideStart) return;
+    const a = JR.acc || (JR.acc = { n: 0, x: 0, y: 0, z: 0, m: 0, m2: 0, ra: 0, rb: 0, rg: 0, rn: 0, hold: false });
+    const m = vlen(v);
+    a.n++; a.x += v[0]; a.y += v[1]; a.z += v[2]; a.m += m; a.m2 += m * m;
+    if (rr && Number.isFinite(rr.alpha)) { a.ra += rr.alpha; a.rb += rr.beta; a.rg += rr.gamma; a.rn++; }
+    if (hold) a.hold = true;
+    if (now - JR.lastMot < 200) return;
+    JR.lastMot = now;
+    const n = a.n, vib = Math.sqrt(Math.max(0, a.m2 / n - (a.m / n) ** 2));
+    const f = S.f || [null, null, null];
+    JR.mot.push([Date.now() - JR.key, r2(a.x / n), r2(a.y / n), r2(a.z / n), r2(vib),
+      a.rn ? r1(a.ra / a.rn) : '', a.rn ? r1(a.rb / a.rn) : '', a.rn ? r1(a.rg / a.rn) : '',
+      r2(f[0]), r2(f[1]), r2(f[2]), r1(S.lastPct), r1(S.sensorSlope), r1(S.slopeShown), S.slopePend ? 1 : 0, a.hold ? 1 : 0,
+      r2(Date.now() - S.aWall < 3000 ? S.aLong : 0), S.speed == null ? '' : r1(S.speed * 3.6)].join(','));
+    JR.acc = null;
+  }
+  async function jFlush() {
+    if (JR.key == null || (!JR.gps.length && !JR.mot.length && !JR.ev.length)) return;
+    const key = JR.key;
+    const chunk = { key, gps: JR.gps.join('\n'), mot: JR.mot.join('\n'), ev: JR.ev.join('\n') };
+    JR.gps = []; JR.mot = []; JR.ev = [];
+    try {
+      await JR.ready;
+      chunk.seq = JR.seq++;
+      chunk.id = key + '-' + String(chunk.seq).padStart(6, '0');
+      await jdb.put(chunk);
+    } catch (e) { /* mémoire pleine ou indisponible : on n’arrête pas la sortie pour autant */ }
+  }
+  // Ne garder que les journaux des 10 sorties les plus récentes
+  async function jPurge(rides) {
+    try {
+      const keep = new Set(rides.sort((a, b) => b.start - a.start).slice(0, 10).map(r => String(r.id)));
+      if (S.rideStart) keep.add(String(S.rideStart));
+      const gone = new Set();
+      for (const id of await jdb.keys()) { const k = String(id).split('-')[0]; if (!keep.has(k)) gone.add(k); }
+      for (const k of gone) await jdb.del(k);
+    } catch (e) {}
+  }
+  async function exportJournal(r) {
+    let chunks = [];
+    try { await jFlush(); chunks = await jdb.getAll(r.id); } catch (e) {}
+    if (!chunks.length) { toast('Aucune donnée détaillée pour cette sortie : le journal n’était pas activé.'); return; }
+    chunks.sort((a, b) => a.seq - b.seq);
+    const join = k => chunks.map(c => c[k]).filter(Boolean).join('\n');
+    const d = new Date(r.start);
+    const stamp = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0') +
+      '-' + String(d.getHours()).padStart(2, '0') + 'h' + String(d.getMinutes()).padStart(2, '0');
+    const text = [
+      '# Compteur vélo : données complètes de la sortie du ' + fmtDate(r.start, true),
+      '# Version 5 du 7 décembre 2026. t_ms = millisecondes depuis le départ (' + new Date(r.id).toISOString() + ', horodatage ' + r.id + ')',
+      '# Résumé : ' + JSON.stringify(r),
+      '# Capteur : accélération avec pesanteur en m/s² (repère du téléphone, moyenne sur 200 ms), vibration = écart type de son intensité,',
+      '# rotation en °/s, g = pesanteur filtrée utilisée pour la pente, pentes en %, vitesses en km/h.',
+      '[EVENEMENTS]', 't_ms,evenement,detail', join('ev'),
+      '[GPS]', 't_ms,lat,lon,precision_m,altitude_m,precision_alt_m,vitesse_gps_kmh,cap_deg,statut,vitesse_affichee_kmh,distance_m,pente_gps,pente_gps_affichee,altitude_lissee_m,denivele_m', join('gps'),
+      '[CAPTEUR]', 't_ms,ax,ay,az,vibration,rot_alpha,rot_beta,rot_gamma,gx,gy,gz,pente_instant,pente_lissee,pente_affichee,en_verification,maintenue,acc_long,vitesse_kmh', join('mot'),
+      ''
+    ].join('\n');
+    const filename = 'donnees-velo-' + stamp + '.txt';
+    const blob = new Blob([text], { type: 'text/plain' });
+    try {
+      const file = new File([blob], filename, { type: 'text/plain' });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: filename }); return; }
+    } catch (e) { if (e && e.name === 'AbortError') return; }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    toast('Fichier ' + filename + ' téléchargé (' + fmt1.format(blob.size / 1048576) + ' Mo).');
   }
 
   // ---------- Messages ----------
@@ -786,6 +930,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
   // Interruption (appel, écran éteint, tunnel, appli fermée) : on comble le trou
   function handleGap(prev, fix, d, dt) {
     S.altTrack = [];
+    jEvent('trou_gps', Math.round(dt) + ' s, ' + Math.round(d) + ' m');
     if (!S.running || !S.lastFixRun) return;
     const v = d / dt, gapMs = dt * 1000;
     if (v >= STOP && v <= 20) {
@@ -823,6 +968,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
 
     if (c.accuracy > MAX_ACC) {               // point trop imprécis : vitesse seulement
       if (hasSpeed) setSpeed(c.speed, t);
+      jGps(c, t, 'imprecis');
       render(); return;
     }
 
@@ -870,6 +1016,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     S.lastFix = fix;
     S.lastFixRun = S.running;
     S.movingSinceFix = 0;
+    jGps(c, t, gap ? 'trou' : !prev ? 'premier' : !moving ? 'arret' : d >= 25 * dt + 3 ? 'saut' : 'ok');
     render();
   }
 
@@ -933,6 +1080,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     const sg = IOS ? -1 : 1;                     // iOS donne les valeurs avec le signe opposé
     const v = [sg * g.x, sg * g.y, sg * g.z];
     if (calibrating) calibSamples.push(v);
+    jMotion(now, v, e.rotationRate, now < S.holdUntil);
     if (!S.f) { S.f = v.slice(); S.lastMotionT = now; return; }
     const dt = Math.min(0.2, Math.max(0.001, (now - S.lastMotionT) / 1000));
     S.lastMotionT = now;
@@ -955,9 +1103,12 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
         if (n < 3) return;
         let th = Math.asin(Math.max(-1, Math.min(1, dot(S.f, c.fw) / n))) * (S.prefs.invert ? -1 : 1);
         const aL = (Date.now() - S.aWall < 3000) ? S.aLong : 0;
-        if (Math.abs(aL) > 1.5) S.holdUntil = now + 800;   // gros freinage ou relance : la correction serait trop incertaine
-        th -= Math.atan(aL / G);               // retire l’effet des accélérations et freinages
+        // L’accélération vue par le GPS arrive avec 1 à 2 s de retard : la corriger fausserait la pente.
+        // Si la vitesse change franchement, la pente affichée est maintenue ; sinon, petite correction.
+        if (Math.abs(aL) > 0.5) { S.holdUntil = now + 800; S.slopePend = null; }
+        th -= Math.atan(aL / G);
         const pct = Math.max(-40, Math.min(40, Math.tan(th) * 100));
+        S.lastPct = pct;
         const k2 = dt / (1.0 + dt);
         S.sensorSlope = S.sensorSlope == null ? pct : S.sensorSlope + k2 * (pct - S.sensorSlope);
         if (now - S.slLastPush >= 100 && now >= S.holdUntil) {
@@ -1062,9 +1213,9 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
       setMsg(el.calibMsg, 'Les deux mesures sont trop différentes (' + fmt0.format(angle) + '°). Le téléphone a peut-être bougé sur son support, ou le vélo penchait. Recommencez depuis la première mesure.', 'bad');
       return;
     }
-    applyCalib(vunit(vadd(u1, u2)), u1, u2);
+    applyCalib(vunit(vadd(u1, u2)), u1, u2, calibFirst, r.m);
   }
-  function applyCalib(up, u1, u2) {
+  function applyCalib(up, u1, u2, m1, m2) {
     const horiz = a => vsub(a, vscale(up, dot(a, up)));
     // Avant du vélo = dos du téléphone (l’écran regarde le cycliste), ramené à l’horizontale.
     // Si le téléphone est presque à plat, on prend le haut de l’écran.
@@ -1076,7 +1227,8 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
       const p1 = Math.asin(Math.max(-1, Math.min(1, dot(u1, fw)))), p2 = Math.asin(Math.max(-1, Math.min(1, dot(u2, fw))));
       ground = Math.abs(Math.tan((p1 - p2) / 2)) * 100;
     }
-    S.calib = { v: 3, up, fw, at: Date.now(), two: !!u2, ground };
+    S.calib = { v: 3, up, fw, at: Date.now(), two: !!u2, ground, m1: m1 || calibFirst, m2: m2 || null };
+    jEvent('calibrage', JSON.stringify(S.calib));
     S.f = vscale(up, 9.81); S.yawRate = 0; S.holdUntil = 0;
     resetSlope();
     calibFirst = null;
@@ -1187,6 +1339,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
       }
     }
     if (lv > 25) B.warned = {};
+    jEvent('batterie', lv + ' %' + (B.api.charging ? ' en charge' : ''));
     renderBatt();
   }
   function renderBatt() {
@@ -1211,6 +1364,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
   }
   function setEco(on) {
     S.prefs.eco = !!on;
+    jEvent('mode_economie', S.prefs.eco ? 'oui' : 'non');
     savePrefs();
     applyEco();
     if (el.ecoChk) el.ecoChk.checked = S.prefs.eco;
@@ -1343,6 +1497,9 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
         S.movingSinceFix += inc;
       }
       tickCount++;
+      const ap = S.prefs.autoPause && Date.now() - S.lastMovingWall > 3000;
+      if (ap !== JR.autoPaused) { JR.autoPaused = ap; jEvent(ap ? 'pause_auto' : 'reprise_auto', ''); }
+      if (tickCount % 10 === 0) jFlush();
       if (tickCount % 10 === 0) persist();
       if (tickCount % 20 === 0) saveTrack();
     }
@@ -1362,6 +1519,9 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
       battHours: S.battStart ? (Date.now() - S.battStart.t) / 3600e3 : null
     };
     const segments = S.track.segments.filter(s => s.length);
+    jEvent('fin', JSON.stringify({ distance: Math.round(S.distance), max_kmh: r1(S.maxSpeed * 3.6), denivele: Math.round(S.gain) }));
+    await jFlush();
+    summary.journal = JR.key === summary.id && JR.seq > 0;
 
     S.running = false;
     releaseWake();
@@ -1374,12 +1534,14 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
 
     if (summary.distance < 50) {
       idb.clearCurrent().catch(() => {});
+      jdb.del(summary.id).catch(() => {});
       toast('Sortie de moins de 50 m\u00A0: elle n’a pas été enregistrée.');
       return;
     }
     try {
       await idb.saveRide(summary, segments);
       idb.clearCurrent().catch(() => {});
+      idb.getRides().then(jPurge).catch(() => {});
       toast('Sortie enregistrée\u00A0: ' + fmt2.format(summary.distance / 1000) + ' km. Retrouvez-la dans Mes sorties.');
     } catch (e) {
       toast('Impossible d’enregistrer la sortie dans la mémoire du téléphone.', 10000);
@@ -1499,13 +1661,19 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
       const del = document.createElement('button');
       del.type = 'button'; del.className = 'btn small ghost'; del.textContent = 'Supprimer';
       confirmButton(del, 'Supprimer', 'Confirmer la suppression', () => {
+        jdb.del(r.id).catch(() => {});
         idb.deleteRide(r.id).then(() => {
           rides.splice(rides.indexOf(r), 1);
           renderRides(rides);
           el.histMsg.textContent = 'Sortie supprimée.';
         }).catch(() => { el.histMsg.textContent = 'La suppression a échoué. Réessayez.'; });
       });
-      actions.append(exp, del);
+      if (r.journal) {
+        const full = document.createElement('button');
+        full.type = 'button'; full.className = 'btn small'; full.textContent = 'Données complètes';
+        full.addEventListener('click', () => exportJournal(r));
+        actions.append(exp, full, del);
+      } else actions.append(exp, del);
       li.appendChild(actions);
       el.rideList.appendChild(li);
     }
@@ -1534,7 +1702,11 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
       S.lastMovingWall = Date.now();
       battMark();
       requestWake();
+      jStart();
+      jEvent('depart', '');
     } else {
+      jEvent('pause', '');
+      jFlush();
       S.running = false;
       S.needNewSeg = true;
       S.trackDirty = true;
@@ -1628,6 +1800,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     el.wakeChk.checked = !!S.prefs.wake;
     el.autoPauseChk.checked = !!S.prefs.autoPause;
     el.ecoChk.checked = !!S.prefs.eco;
+    $('journalChk').checked = S.prefs.journal !== false;
     el.ecoAutoChk.checked = !!S.prefs.ecoAuto;
     if (!calibrating && !calibFirst) { showCalibState(); calibButtons(1); }
     showAltState();
@@ -1639,6 +1812,10 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
   }));
   el.invertChk.addEventListener('change', () => { S.prefs.invert = el.invertChk.checked; resetSlope(); savePrefs(); render(); });
   el.ecoChk.addEventListener('change', () => setEco(el.ecoChk.checked));
+  $('journalChk').addEventListener('change', () => {
+    S.prefs.journal = $('journalChk').checked; savePrefs();
+    if (S.prefs.journal) jStart(); else jFlush();
+  });
   el.ecoAutoChk.addEventListener('change', () => { S.prefs.ecoAuto = el.ecoAutoChk.checked; savePrefs(); });
   el.wakeChk.addEventListener('change', () => {
     S.prefs.wake = el.wakeChk.checked; savePrefs();
@@ -1649,16 +1826,25 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
   el.calib2Btn.addEventListener('click', calibStep2);
   el.calibOneBtn.addEventListener('click', () => { if (calibFirst) applyCalib(vunit(calibFirst)); });
   // Main sur le téléphone : il bouge un peu dans son support, la pente est maintenue un instant
-  document.addEventListener('pointerdown', () => { S.holdUntil = Math.max(S.holdUntil, performance.now() + 1500); }, { passive: true });
+  document.addEventListener('pointerdown', () => { S.holdUntil = Math.max(S.holdUntil, performance.now() + 1500); jEvent('ecran_touche', ''); }, { passive: true });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') { persist(); S.trackDirty = true; saveTrack(); }
+    if (document.visibilityState === 'hidden') { persist(); S.trackDirty = true; saveTrack(); jEvent('appli_en_arriere_plan', ''); jFlush(); }
     else {
+      jEvent('appli_au_premier_plan', '');
       if (S.running) requestWake();
       if (gpsWanted) restartGps(300, 'retour à l’écran');
     }
   });
-  window.addEventListener('pagehide', () => { persist(); S.trackDirty = true; saveTrack(); });
+  window.addEventListener('pagehide', () => {
+    persist(); S.trackDirty = true; saveTrack();
+    jEvent('appli_fermee', '');
+    // Écriture immédiate (la base du téléphone n’a pas toujours le temps de finir avant la fermeture)
+    if (JR.key != null && (JR.gps.length || JR.mot.length || JR.ev.length)) {
+      store.set('velo.journalPending', { key: JR.key, gps: JR.gps, mot: JR.mot, ev: JR.ev });
+      JR.gps = []; JR.mot = []; JR.ev = [];
+    }
+  });
 
   // ---------- Démarrage ----------
   // Les versions récentes de Chrome ont aussi une demande d’autorisation : on écoute le capteur dès le départ,
@@ -1672,6 +1858,8 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     S.running = true;
     S.needNewSeg = true;
     S.lastMovingWall = Date.now();
+    jStart();
+    jEvent('reprise_apres_fermeture', '');
     startGps();
     requestWake();
     toast('Sortie reprise après la fermeture de l’appli.');
