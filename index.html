@@ -65,6 +65,7 @@
   --bad: #EF5A50;
 }
 *, *::before, *::after { box-sizing: inherit; }
+[hidden] { display: none !important; }
 html { height: 100%; scroll-padding-top: env(safe-area-inset-top, 0px); }
 body {
   height: 100%;
@@ -95,6 +96,12 @@ button, input { font: inherit; color: inherit; }
 /* Barre d’état */
 .status { grid-area: status; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .status-actions { display: flex; gap: 8px; flex: none; }
+.status-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+.batt span { overflow: visible; }
+.batt { flex: none; }
+.batt svg { width: 24px; height: 13px; flex: none; }
+.batt[data-tone="warn"] { color: var(--warn); }
+.batt[data-tone="bad"] { color: var(--bad); }
 .pill { display: inline-flex; align-items: center; gap: 8px; font-size: .95rem; font-weight: 500; color: var(--muted); min-width: 0; }
 .pill span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--line); flex: none; }
@@ -273,6 +280,20 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
   .slope-value { font-size: min(7vw, 12vh, 5rem); }
   .slope { min-height: 0; }
 }
+/* Mode économie : noir intégral (les écrans OLED n’allument pas les pixels noirs), aucune animation */
+:root[data-eco="1"] {
+  color-scheme: dark;
+  --bg: #000000; --surface: #0A0A0A; --surface-2: #141414; --ink: #D4D9DC; --muted: #7A848B;
+  --line: #24292D; --on-ink: #000000; --focus: #7DB3FF; --ok: #3FA35F; --warn: #E0823F; --bad: #E0534A;
+}
+:root[data-eco="1"] *, :root[data-eco="1"] *::before, :root[data-eco="1"] *::after { transition: none !important; animation: none !important; }
+.slope[data-cat="c1"] { --accent: #3FA35F; } .slope[data-cat="c2"] { --accent: #E5B817; } .slope[data-cat="c3"] { --accent: #E8742A; }
+.slope[data-cat="c4"] { --accent: #E0534A; } .slope[data-cat="c5"] { --accent: #B98CFF; } .slope[data-cat="d1"] { --accent: #5B9FE0; } .slope[data-cat="d2"] { --accent: #4A86D6; }
+:root[data-eco="1"] .slope { --slope-bg: #000000; --slope-ink: var(--accent, var(--ink)); box-shadow: inset 0 0 0 2px var(--accent, var(--line)); }
+.sleep { position: fixed; inset: 0; z-index: 40; background: #000; color: #5E666C; display: grid; place-items: center; text-align: center; padding: 24px; }
+.sleep b { display: block; font-family: var(--num); font-weight: 600; font-size: 4.5rem; line-height: 1; color: #6E777D; font-variant-numeric: tabular-nums; }
+.sleep span { display: block; margin-top: 10px; font-size: .95rem; }
+.version { margin: 0 0 14px; font-size: .85rem; color: var(--muted); }
 @media (prefers-reduced-motion: reduce) {
   .road-g, .slope, .toast { transition: none; }
 }
@@ -281,7 +302,13 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
 <body>
 <main class="app">
   <header class="status">
-    <div class="pill" id="gpsPill" data-state="off"><i class="dot" aria-hidden="true"></i><span id="gpsText">GPS inactif</span></div>
+    <div class="status-left">
+      <div class="pill" id="gpsPill" data-state="off"><i class="dot" aria-hidden="true"></i><span id="gpsText">GPS inactif</span></div>
+      <div class="pill batt" id="battPill" hidden>
+        <svg viewBox="0 0 26 14" aria-hidden="true"><rect x="1" y="1" width="21" height="12" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="23" y="4.5" width="2.2" height="5" rx="1" fill="currentColor"/><rect id="battLvl" x="3" y="3" width="17" height="8" rx="1.2" fill="currentColor"/></svg>
+        <span id="battText"></span>
+      </div>
+    </div>
     <div class="status-actions">
       <button class="icon-btn" id="historyBtn" type="button" aria-label="Mes sorties">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -345,6 +372,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
 </main>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+<div class="sleep" id="sleep" hidden><div><b id="sleepSpeed">0,0</b><span id="sleepInfo"></span><span>Écran de veille pendant l’arrêt. Touchez pour rallumer.</span></div></div>
 
 <dialog id="settings" aria-labelledby="setTitle">
   <h2 id="setTitle">Réglages</h2>
@@ -359,12 +387,14 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
   </fieldset>
 
   <div class="set">
-    <h3>Calibrer le capteur</h3>
-    <p>Fixez le téléphone sur le guidon, guidon bien droit. Posez le vélo sur un sol plat et tenez-le bien vertical (pas appuyé sur sa béquille), immobile, puis lancez la calibration. À refaire si vous changez la position du téléphone.</p>
+    <h3>Calibrer le capteur (deux mesures)</h3>
+    <p>Fixez le téléphone sur le guidon, guidon bien droit. Tenez le vélo bien vertical (pas sur sa béquille), immobile, et lancez la première mesure. Faites ensuite faire demi-tour au vélo en reposant les roues exactement aux mêmes endroits, puis lancez la deuxième mesure. Le zéro est la moyenne des deux : la pente du sol s’annule, même si le sol n’est pas plat. À refaire si vous changez la position du téléphone.</p>
     <div class="row">
-      <button class="btn small" id="calibBtn" type="button">Calibrer à plat</button>
-      <span class="msg" id="calibMsg">Pas encore calibré</span>
+      <button class="btn small" id="calibBtn" type="button">Première mesure</button>
+      <button class="btn small" id="calib2Btn" type="button" hidden>Deuxième mesure, vélo retourné</button>
     </div>
+    <div class="msg" id="calibMsg">Pas encore calibré</div>
+    <button class="link-btn" id="calibOneBtn" type="button" hidden>Sol parfaitement plat : garder la première mesure seule</button>
   </div>
 
   <div class="set">
@@ -384,12 +414,20 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
   </div>
 
   <div class="set">
+    <h3>Économie de batterie</h3>
+    <label class="check"><input type="checkbox" id="ecoChk"><span>Mode économie : écran noir, affichage rafraîchi moins souvent, écran de veille noir pendant les arrêts</span></label>
+    <label class="check"><input type="checkbox" id="ecoAutoChk"><span>Passer en mode économie tout seul quand la batterie descend à 20 %</span></label>
+    <p>Le plus efficace reste de baisser la luminosité de l’écran et de couper les données mobiles pendant la sortie : le GPS fonctionne sans réseau.</p>
+  </div>
+
+  <div class="set">
     <h3>Diagnostic GPS</h3>
     <p>Si la position n’arrive pas, lancez le test à l’extérieur et laissez cette fenêtre ouverte une minute. L’appli relance la recherche toute seule en cas d’échec.</p>
     <dl class="diag" id="diag"></dl>
     <div class="row"><button class="btn small" id="gpsTestBtn" type="button">Tester le GPS</button></div>
   </div>
 
+  <p class="version">Compteur vélo, version 4 du 5 décembre 2026</p>
   <div class="dlg-actions"><button class="btn small primary" id="closeSettings" type="button">Fermer</button></div>
 </dialog>
 
@@ -414,7 +452,9 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     dlg: $('settings'), calibBtn: $('calibBtn'), calibMsg: $('calibMsg'), invertChk: $('invertChk'), wakeChk: $('wakeChk'),
     autoPauseChk: $('autoPauseChk'), altInput: $('altInput'), altApply: $('altApply'), altMsg: $('altMsg'), closeSettings: $('closeSettings'),
     diag: $('diag'), gpsTestBtn: $('gpsTestBtn'),
-    histDlg: $('history'), histSum: $('histSum'), histMsg: $('histMsg'), rideList: $('rideList'), closeHistory: $('closeHistory')
+    histDlg: $('history'), histSum: $('histSum'), histMsg: $('histMsg'), rideList: $('rideList'), closeHistory: $('closeHistory'),
+    battPill: $('battPill'), battText: $('battText'), battLvl: $('battLvl'), calib2Btn: $('calib2Btn'), calibOneBtn: $('calibOneBtn'),
+    ecoChk: $('ecoChk'), ecoAutoChk: $('ecoAutoChk'), sleep: $('sleep'), sleepSpeed: $('sleepSpeed'), sleepInfo: $('sleepInfo')
   };
 
   const STOP = 0.8;              // m/s : en dessous, le vélo est considéré à l’arrêt
@@ -423,6 +463,9 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
   const GAP_S = 15;              // s : au-delà, on considère qu’il y a eu une interruption
   const ALT_STEP = 4;            // m : seuil anti-bruit pour le dénivelé
   const RESUME_MAX = 30 * 60e3;  // reprise automatique si l’appli a été fermée depuis moins de 30 min
+  const A_MAX = 3.5;             // m/s² : un vélo ne gagne ni ne perd de vitesse plus vite que ça
+  const SLOPE_CONFIRM = 1000;    // ms : un écart de pente doit persister ce temps (même sens) avant d’être affiché
+  const SLOPE_MAX = 30;          // % : au-delà, valeur impossible sur route, ignorée
   const fmt0 = new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 0 });
   const fmt1 = new Intl.NumberFormat('fr-FR', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
   const fmt2 = new Intl.NumberFormat('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -440,10 +483,12 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     gps: 'off',
     odo: 0, altTrack: [], gpsSlope: null, gpsSlopeWall: 0,
     altS: null, altRef: null,
-    aLong: 0, aWall: 0, vPrev: null,
+    aLong: 0, aWall: 0, vWin: [], spHist: [], speedT: 0,
     sensor: 'unknown', f: null, lastMotionT: 0, calib: null, sensorSlope: null, yawRate: 0, holdUntil: 0,
+    slWin: [], slLastPush: 0, slLastCheck: 0, slopeShown: null, slopePend: null, gpsWin: [], gpsSlopeShown: null,
+    battStart: null,
     track: { segments: [] }, needNewSeg: true, trackDirty: false,
-    prefs: { source: 'auto', invert: false, wake: true, autoPause: true, altOffset: 0 }
+    prefs: { source: 'auto', invert: false, wake: true, autoPause: true, altOffset: 0, eco: false, ecoAuto: true }
   };
 
   // ---------- Reprise de la sortie en cours ----------
@@ -453,6 +498,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     S.distance = +saved.distance || 0; S.elapsedMs = +saved.elapsedMs || 0;
     S.movingMs = +saved.movingMs || 0; S.maxSpeed = +saved.maxSpeed || 0; S.gain = +saved.gain || 0;
     S.rideStart = saved.rideStart || (S.elapsedMs > 0 ? Date.now() - S.elapsedMs : null);
+    S.battStart = saved.battStart || null;
     const age = Date.now() - (+saved.savedAt || 0);
     if (saved.running && age >= 0 && age < RESUME_MAX) {
       resumeAfterRestart = true;
@@ -475,7 +521,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
   function persist() {
     store.set('velo.session', {
       distance: S.distance, elapsedMs: S.elapsedMs, movingMs: S.movingMs, maxSpeed: S.maxSpeed, gain: S.gain,
-      rideStart: S.rideStart, running: S.running, savedAt: Date.now(),
+      rideStart: S.rideStart, running: S.running, savedAt: Date.now(), battStart: S.battStart,
       lastFix: S.lastFix ? { lat: S.lastFix.lat, lon: S.lastFix.lon, t: S.lastFix.t } : null
     });
   }
@@ -553,6 +599,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     const seg = segs[segs.length - 1];
     const last = seg[seg.length - 1];
     if (last && fix.t - last[0] < 15000 && haversine({ lat: last[1], lon: last[2] }, fix) < 5) return;
+    if (last && fix.t > last[0] && haversine({ lat: last[1], lon: last[2] }, fix) / ((fix.t - last[0]) / 1000) > 25) return;   // saut GPS
     seg.push([fix.t, Math.round(fix.lat * 1e6) / 1e6, Math.round(fix.lon * 1e6) / 1e6, fix.alt == null ? null : Math.round(fix.alt * 10) / 10]);
     S.trackDirty = true;
   }
@@ -637,7 +684,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     gpsWanted = false;
     closeGps();
     if (S.gps !== 'denied' && S.gps !== 'unsupported') S.gps = 'off';
-    S.speed = null; S.lastFix = null; S.lastFixRun = false; S.vPrev = null;
+    S.speed = null; S.lastFix = null; S.lastFixRun = false; S.vWin = []; S.spHist = []; S.speedT = 0;
     S.altS = null; S.altRef = null; S.altTrack = [];
   }
 
@@ -693,19 +740,47 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     return 2 * R * Math.asin(Math.min(1, Math.sqrt(s)));
   }
 
+  function median(a) {
+    const b = a.slice().sort((x, y) => x - y), n = b.length;
+    return n ? (n % 2 ? b[(n - 1) / 2] : (b[n / 2 - 1] + b[n / 2]) / 2) : null;
+  }
+
+  // Vitesse vérifiée : une valeur isolée n’est jamais affichée, elle doit être confirmée par la mesure suivante
+  // (médiane des 3 dernières). Et la vitesse affichée ne varie pas plus vite qu’un vélo ne le peut (A_MAX).
   function setSpeed(v, t) {
-    if (v > 33) return;                       // > 120 km/h : point aberrant
-    S.speed = S.speed == null ? v : S.speed + 0.6 * (v - S.speed);
-    S.lastSpeedWall = Date.now();
-    if (S.vPrev) {
-      const dt = (t - S.vPrev.t) / 1000;
-      if (dt >= 0.3 && dt <= 5) {
-        const a = (S.speed - S.vPrev.v) / dt;
-        S.aLong += 0.5 * (a - S.aLong);
-        S.aWall = Date.now();
-      }
+    if (!(v >= 0) || v > 30) return;          // > 108 km/h : point aberrant
+    const w = S.vWin;
+    w.push({ v, t });
+    while (w.length > 3 || (w.length && t - w[0].t > 5000)) w.shift();
+    let m;
+    const confirmed = w.length >= 3 ? median(w.map(x => x.v)) : null;
+    S.vConfirmed = confirmed;
+    if (w.length >= 3) m = confirmed;
+    else if (S.speed == null) m = w.length === 2 ? Math.min(w[0].v, w[1].v) : v;
+    else m = w.reduce((best, x) => Math.abs(x.v - S.speed) < Math.abs(best - S.speed) ? x.v : best, w[0].v);
+    if (S.speed != null && S.speedT) {
+      const dt = Math.max(0.2, Math.min(5, (t - S.speedT) / 1000));
+      const lim = A_MAX * dt + 0.3;
+      m = Math.max(S.speed - lim, Math.min(S.speed + lim, m));
+      S.speed += 0.7 * (m - S.speed);
+    } else {
+      S.speed = m;
     }
-    S.vPrev = { v: S.speed, t };
+    S.speedT = t;
+    S.lastSpeedWall = Date.now();
+    // Accélération (pour corriger la pente) : tendance de la vitesse sur les 4 dernières secondes
+    const h = S.spHist;
+    h.push({ t, v: S.speed });
+    while (h.length && t - h[0].t > 4000) h.shift();
+    if (h.length >= 3 && h[h.length - 1].t - h[0].t >= 2000) {
+      let mt = 0, mv = 0;
+      for (const p of h) { mt += p.t; mv += p.v; }
+      mt /= h.length; mv /= h.length;
+      let num = 0, den = 0;
+      for (const p of h) { num += (p.t - mt) * (p.v - mv); den += (p.t - mt) ** 2; }
+      S.aLong = den > 0 ? Math.max(-2.5, Math.min(2.5, num / den * 1000)) : 0;
+      S.aWall = Date.now();
+    }
   }
 
   // Interruption (appel, écran éteint, tunnel, appli fermée) : on comble le trou
@@ -764,8 +839,8 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     const gap = !!prev && dt > GAP_S;
 
     if (gap) {
-      S.vPrev = null;
-      if (hasSpeed) { S.speed = c.speed; S.lastSpeedWall = Date.now(); } else { S.speed = null; }
+      S.vWin = []; S.spHist = [];
+      if (hasSpeed && c.speed <= 30) { S.speed = c.speed; S.speedT = t; S.lastSpeedWall = Date.now(); } else { S.speed = null; S.speedT = 0; }
       handleGap(prev, fix, d, dt);
     } else if (hasSpeed) {
       setSpeed(c.speed, t);
@@ -776,11 +851,12 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     const moving = S.speed != null && S.speed >= STOP;
     if (moving) S.lastMovingWall = Date.now();
 
-    if (!gap && prev && moving && d < 40 * dt) {
+    if (!gap && prev && moving && d < 25 * dt + 3) {
       S.odo += d;
       if (S.running) {
         S.distance += d;
-        if (S.speed > S.maxSpeed) S.maxSpeed = S.speed;
+        const top = Math.max(S.speed, S.vConfirmed || 0);
+        if (top > S.maxSpeed && S.vWin.length >= 3 && c.accuracy <= 20) S.maxSpeed = top;
       }
       if (fix.alt !== null && d > 0.5) {
         S.altTrack.push({ d: S.odo, alt: fix.alt });
@@ -807,8 +883,13 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     let num = 0, den = 0;
     for (const p of pts) { num += (p.d - md) * (p.alt - ma); den += (p.d - md) ** 2; }
     if (den <= 0) return;
-    S.gpsSlope = Math.max(-35, Math.min(35, (num / den) * 100));
+    const g = (num / den) * 100;
+    if (Math.abs(g) > SLOPE_MAX) return;      // impossible sur route
+    S.gpsSlope = g;
     S.gpsSlopeWall = Date.now();
+    S.gpsWin.push(g);
+    while (S.gpsWin.length > 3) S.gpsWin.shift();
+    S.gpsSlopeShown = S.gpsWin.length >= 2 ? median(S.gpsWin) : null;   // confirmée par au moins deux calculs
   }
 
   // ---------- Capteur de mouvement : pente instantanée ----------
@@ -825,8 +906,8 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
   function requestMotion() {
     if (needsMotionPerm) {
       return window.DeviceMotionEvent.requestPermission()
-        .then(r => { if (r === 'granted') attachMotion(); else S.sensor = 'none'; render(); })
-        .catch(() => { S.sensor = 'none'; render(); });
+        .then(r => { if (r !== 'denied') attachMotion(); else S.sensor = 'none'; render(); })
+        .catch(() => { attachMotion(); render(); });
     }
     attachMotion();
     return Promise.resolve();
@@ -855,7 +936,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     if (!S.f) { S.f = v.slice(); S.lastMotionT = now; return; }
     const dt = Math.min(0.2, Math.max(0.001, (now - S.lastMotionT) / 1000));
     S.lastMotionT = now;
-    const k = dt / (0.6 + dt);
+    const k = dt / (0.3 + dt);           // filtre court : la médiane qui suit écarte les à-coups
     for (let i = 0; i < 3; i++) S.f[i] += k * (v[i] - S.f[i]);
 
     const c = S.calib;
@@ -874,14 +955,43 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
         if (n < 3) return;
         let th = Math.asin(Math.max(-1, Math.min(1, dot(S.f, c.fw) / n))) * (S.prefs.invert ? -1 : 1);
         const aL = (Date.now() - S.aWall < 3000) ? S.aLong : 0;
+        if (Math.abs(aL) > 1.5) S.holdUntil = now + 800;   // gros freinage ou relance : la correction serait trop incertaine
         th -= Math.atan(aL / G);               // retire l’effet des accélérations et freinages
         const pct = Math.max(-40, Math.min(40, Math.tan(th) * 100));
         const k2 = dt / (1.0 + dt);
         S.sensorSlope = S.sensorSlope == null ? pct : S.sensorSlope + k2 * (pct - S.sensorSlope);
+        if (now - S.slLastPush >= 100 && now >= S.holdUntil) {
+          S.slLastPush = now;
+          S.slWin.push({ t: now, v: pct });
+          while (S.slWin.length && now - S.slWin[0].t > 3000) S.slWin.shift();
+        }
       }
+      if (now - S.slLastCheck >= 250) { S.slLastCheck = now; if (now >= S.holdUntil) verifySlope(now); }
     }
-    if (now - lastSlopeRender > 200) { lastSlopeRender = now; render(); }
+    if (now - lastSlopeRender > (S.prefs.eco ? 1000 : 250)) { lastSlopeRender = now; render(); }
   }
+
+  // Pente vérifiée : la valeur affichée ne change franchement que si la nouvelle mesure
+  // reste stable pendant SLOPE_CONFIRM. Les petites variations (1 % ou moins) sont suivies en douceur.
+  // 1. Médiane des mesures de la dernière seconde et quart : une bosse ou un à-coup plus court que ~0,6 s n’y entre pas.
+  // 2. Petit écart (1,5 % ou moins) : suivi en douceur.
+  // 3. Gros écart : il doit persister dans le même sens pendant SLOPE_CONFIRM, puis l’affichage le rejoint
+  //    progressivement (6 % par seconde au plus, comme une route qui change de pente).
+  function verifySlope(now) {
+    const win = S.slWin.filter(p => now - p.t <= 1250);
+    if (win.length < 6) return;
+    const cand = median(win.map(p => p.v));
+    if (Math.abs(cand) > SLOPE_MAX) { S.slopePend = null; return; }      // impossible sur route : ignorée
+    if (S.slopeShown == null) { S.slopeShown = cand; return; }
+    const diff = cand - S.slopeShown;
+    if (Math.abs(diff) <= 1.5) { S.slopeShown += 0.35 * diff; S.slopePend = null; return; }
+    const sign = diff > 0 ? 1 : -1;
+    if (!S.slopePend || S.slopePend.sign !== sign) { S.slopePend = { sign, since: now }; return; }
+    if (now - S.slopePend.since < SLOPE_CONFIRM) return;
+    const step = Math.min(Math.abs(diff) * 0.5, 1.5);                    // 1,5 % par quart de seconde au plus
+    S.slopeShown += sign * step;
+  }
+  function resetSlope() { S.slWin = []; S.slopeShown = null; S.slopePend = null; S.sensorSlope = null; }
 
   function screenAngle() {
     const a = (screen.orientation && typeof screen.orientation.angle === 'number') ? screen.orientation.angle
@@ -899,38 +1009,78 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
 
   function setMsg(node, text, tone) { node.textContent = text; node.dataset.tone = tone || ''; }
 
-  function calibrate() {
-    const p = requestMotion();
-    el.calibBtn.disabled = true;
-    setMsg(el.calibMsg, 'Mesure en cours, ne bougez pas le vélo…');
-    p.then(() => {
+  // Calibrage en deux mesures : une dans un sens, une après un demi-tour du vélo.
+  // La pente du sol s’inverse entre les deux, le défaut de fixation du téléphone non :
+  // la moyenne des deux donne le vrai zéro, la demi-différence donne la pente du sol.
+  let calibFirst = null;
+  const vadd = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+
+  function measure(ms) {
+    return requestMotion().then(() => new Promise(resolve => {
       calibSamples = []; calibrating = true;
-      setTimeout(finishCalib, 2000);
-    });
+      setTimeout(() => { calibrating = false; resolve(calibSamples.slice()); }, ms);
+    }));
   }
-
-  function finishCalib() {
-    calibrating = false; el.calibBtn.disabled = false;
-    const n = calibSamples.length;
-    if (n < 10) { setMsg(el.calibMsg, 'Aucune donnée du capteur de mouvement ici. La pente sera estimée par l’altitude GPS.', 'bad'); render(); return; }
+  function meanOf(samples) {
+    const n = samples.length;
+    if (n < 10) return { err: 'Aucune donnée du capteur de mouvement ici. La pente sera estimée par l’altitude GPS.' };
     const m = [0, 0, 0];
-    for (const v of calibSamples) for (let i = 0; i < 3; i++) m[i] += v[i] / n;
+    for (const v of samples) for (let i = 0; i < 3; i++) m[i] += v[i] / n;
     let ss = 0;
-    for (const v of calibSamples) for (let i = 0; i < 3; i++) ss += (v[i] - m[i]) ** 2;
-    if (Math.sqrt(ss / n) > 0.8) { setMsg(el.calibMsg, 'Le téléphone a bougé pendant la mesure. Recommencez, vélo immobile.', 'bad'); return; }
-
-    if (vlen(m) < 7) { setMsg(el.calibMsg, 'Mesure du capteur anormale. Recommencez, vélo immobile.', 'bad'); return; }
-
-    // Verticale du vélo = direction de la pesanteur mesurée, vélo droit et à plat
-    const up = vunit(m);
+    for (const v of samples) for (let i = 0; i < 3; i++) ss += (v[i] - m[i]) ** 2;
+    if (Math.sqrt(ss / n) > 0.8) return { err: 'Le téléphone a bougé pendant la mesure. Recommencez, vélo immobile.' };
+    if (vlen(m) < 7) return { err: 'Mesure du capteur anormale. Recommencez, vélo immobile.' };
+    return { m };
+  }
+  function calibButtons(step) {
+    el.calibBtn.hidden = step === 2;
+    el.calib2Btn.hidden = step !== 2;
+    el.calibOneBtn.hidden = step !== 2;
+    el.calibBtn.textContent = S.calib ? 'Recalibrer : première mesure' : 'Première mesure';
+  }
+  async function calibStep1() {
+    el.calibBtn.disabled = true;
+    setMsg(el.calibMsg, 'Première mesure en cours, ne bougez pas le vélo…');
+    const r = meanOf(await measure(2000));
+    el.calibBtn.disabled = false;
+    if (r.err) { setMsg(el.calibMsg, r.err, 'bad'); render(); return; }
+    calibFirst = r.m;
+    calibButtons(2);
+    setMsg(el.calibMsg, 'Première mesure faite. Faites faire demi-tour au vélo en reposant les roues aux mêmes endroits, tenez-le droit, puis lancez la deuxième mesure.');
+  }
+  async function calibStep2() {
+    if (!calibFirst) { calibButtons(1); return; }
+    el.calib2Btn.disabled = true;
+    setMsg(el.calibMsg, 'Deuxième mesure en cours, ne bougez pas le vélo…');
+    const r = meanOf(await measure(2000));
+    el.calib2Btn.disabled = false;
+    if (r.err) { setMsg(el.calibMsg, r.err + ' (deuxième mesure)', 'bad'); return; }
+    const u1 = vunit(calibFirst), u2 = vunit(r.m);
+    const angle = Math.acos(Math.max(-1, Math.min(1, dot(u1, u2)))) * 180 / Math.PI;
+    if (angle > 10) {
+      calibFirst = null; calibButtons(1);
+      setMsg(el.calibMsg, 'Les deux mesures sont trop différentes (' + fmt0.format(angle) + '°). Le téléphone a peut-être bougé sur son support, ou le vélo penchait. Recommencez depuis la première mesure.', 'bad');
+      return;
+    }
+    applyCalib(vunit(vadd(u1, u2)), u1, u2);
+  }
+  function applyCalib(up, u1, u2) {
     const horiz = a => vsub(a, vscale(up, dot(a, up)));
     // Avant du vélo = dos du téléphone (l’écran regarde le cycliste), ramené à l’horizontale.
     // Si le téléphone est presque à plat, on prend le haut de l’écran.
     let fw = horiz([0, 0, -1]);
     if (vlen(fw) < 0.3) fw = horiz(topAxis());
     fw = vunit(fw);
-    S.calib = { v: 3, up, fw, at: Date.now() };
-    S.f = m.slice(); S.sensorSlope = 0; S.yawRate = 0; S.holdUntil = 0;
+    let ground = null;
+    if (u2) {
+      const p1 = Math.asin(Math.max(-1, Math.min(1, dot(u1, fw)))), p2 = Math.asin(Math.max(-1, Math.min(1, dot(u2, fw))));
+      ground = Math.abs(Math.tan((p1 - p2) / 2)) * 100;
+    }
+    S.calib = { v: 3, up, fw, at: Date.now(), two: !!u2, ground };
+    S.f = vscale(up, 9.81); S.yawRate = 0; S.holdUntil = 0;
+    resetSlope();
+    calibFirst = null;
+    calibButtons(1);
     store.set('velo.calib2', S.calib);
     try { localStorage.removeItem('velo.calib'); } catch (e) {}
     showCalibState();
@@ -939,9 +1089,12 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
 
   function showCalibState() {
     if (S.calib && S.calib.at) {
-      const d = new Date(S.calib.at);
+      const d = new Date(S.calib.at), c = S.calib;
+      const how = c.two ? (c.ground != null && c.ground >= 0.3
+        ? ', en deux mesures. Le sol penchait de ' + fmt1.format(c.ground) + ' % : c’est compensé.'
+        : ', en deux mesures (sol plat).') : ', en une mesure.';
       setMsg(el.calibMsg, 'Calibré le ' + d.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' }) + ' à ' +
-        d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }), 'ok');
+        d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }) + how, 'ok');
     } else if (S.sensor === 'none') {
       setMsg(el.calibMsg, 'Capteur de mouvement non détecté pour l’instant.');
     } else if (oldCalib) {
@@ -953,17 +1106,18 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
 
   function currentSlope() {
     const src = S.prefs.source;
-    const sensorReady = S.sensor === 'ok' && S.calib && S.sensorSlope != null;
-    const gpsReady = S.gpsSlope != null && Date.now() - S.gpsSlopeWall < 30000;
+    const sensorReady = S.sensor === 'ok' && S.calib && S.slopeShown != null;
+    const gpsReady = S.gpsSlopeShown != null && Date.now() - S.gpsSlopeWall < 30000;
     const sensorHint = S.sensor === 'none' ? 'Capteur de mouvement indisponible ici. Choisissez l’altitude GPS dans les réglages.'
       : oldCalib ? 'Nouvelle méthode, plus stable en virage\u00A0: recalibrez le capteur dans les réglages.'
       : 'Calibrez le capteur à plat dans les réglages.';
-    const sensorSrc = performance.now() < S.holdUntil ? 'Capteur du téléphone, valeur maintenue en virage' : 'Capteur du téléphone';
+    const sensorSrc = performance.now() < S.holdUntil ? 'Capteur du téléphone, valeur maintenue (virage, freinage ou écran touché)'
+      : S.slopePend ? 'Capteur du téléphone, nouvelle valeur en vérification…' : 'Capteur du téléphone, valeur vérifiée';
     const gpsHint = 'Roulez quelques dizaines de mètres pour l’estimation par l’altitude GPS.';
-    if (src === 'sensor') return sensorReady ? { v: S.sensorSlope, src: sensorSrc } : { v: null, hint: sensorHint };
-    if (src === 'gps') return gpsReady ? { v: S.gpsSlope, src: 'Altitude GPS (moyenne sur 80 m)' } : { v: null, hint: gpsHint };
-    if (sensorReady) return { v: S.sensorSlope, src: sensorSrc };
-    if (gpsReady) return { v: S.gpsSlope, src: 'Altitude GPS (moyenne sur 80 m)' };
+    if (src === 'sensor') return sensorReady ? { v: S.slopeShown, src: sensorSrc } : { v: null, hint: sensorHint };
+    if (src === 'gps') return gpsReady ? { v: S.gpsSlopeShown, src: 'Altitude GPS (moyenne sur 80 m)' } : { v: null, hint: gpsHint };
+    if (sensorReady) return { v: S.slopeShown, src: sensorSrc };
+    if (gpsReady) return { v: S.gpsSlopeShown, src: 'Altitude GPS (moyenne sur 80 m)' };
     return { v: null, hint: S.sensor === 'none' ? gpsHint : oldCalib ? sensorHint : 'Calibrez le capteur dans les réglages, ou roulez un peu pour l’estimation par GPS.' };
   }
 
@@ -990,6 +1144,80 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
   }
   function releaseWake() { try { if (wakeLock) wakeLock.release(); } catch (e) {} wakeLock = null; }
 
+  // ---------- Batterie ----------
+  const B = { api: null, warned: {} };
+  const battLevel = () => B.api ? Math.round(B.api.level * 100) : null;
+  function battInit() {
+    if (!navigator.getBattery) return;
+    navigator.getBattery().then(b => {
+      B.api = b;
+      b.addEventListener('levelchange', battUpdate);
+      b.addEventListener('chargingchange', battUpdate);
+      battUpdate();
+    }).catch(() => {});
+  }
+  // Point de départ du calcul de consommation : début de sortie, ou fin de la recharge
+  function battMark() {
+    if (!B.api || !S.running) return;
+    if (B.api.charging) { S.battStart = null; return; }
+    if (!S.battStart) S.battStart = { t: Date.now(), l: B.api.level };
+  }
+  function battRate() {                 // % par heure pendant la sortie
+    if (!B.api || B.api.charging || !S.running || !S.battStart) return null;
+    const h = (Date.now() - S.battStart.t) / 3600e3, used = (S.battStart.l - B.api.level) * 100;
+    return h >= 0.25 && used >= 2 ? used / h : null;
+  }
+  function fmtLeft(h) {
+    const m = Math.max(0, Math.round(h * 60));
+    return m < 60 ? m + '\u00A0min' : Math.floor(m / 60) + '\u00A0h\u00A0' + String(m % 60).padStart(2, '0');
+  }
+  function battUpdate() {
+    const lv = battLevel();
+    if (lv == null) return;
+    battMark();
+    if (S.running && !B.api.charging) {
+      const r = battRate(), left = r ? ' Il reste environ ' + fmtLeft(lv / r) + '.' : '';
+      if (lv <= 20 && !B.warned[20]) {
+        B.warned[20] = true;
+        if (S.prefs.ecoAuto && !S.prefs.eco) { setEco(true); toast('Batterie à ' + lv + '\u00A0%.' + left + ' Mode économie activé.', 10000); }
+        else toast('Batterie à ' + lv + '\u00A0%.' + left, 10000);
+      } else if (lv <= 10 && !B.warned[10]) {
+        B.warned[10] = true;
+        toast('Batterie à ' + lv + '\u00A0% seulement.' + left + ' Pensez à terminer la sortie pour l’enregistrer.', 12000);
+      }
+    }
+    if (lv > 25) B.warned = {};
+    renderBatt();
+  }
+  function renderBatt() {
+    const lv = battLevel();
+    if (lv == null) return;
+    el.battPill.hidden = false;
+    const r = battRate();
+    let txt = lv + '\u00A0%';
+    if (B.api.charging) txt += ' en charge';
+    else if (r) { const m = Math.round(lv / r * 60); txt += ' · ' + (m < 60 ? m + '\u00A0min' : Math.floor(m / 60) + 'h' + String(m % 60).padStart(2, '0')); }
+    el.battText.textContent = txt;
+    el.battLvl.setAttribute('width', (17 * Math.max(0.04, lv / 100)).toFixed(1));
+    el.battPill.dataset.tone = B.api.charging ? '' : lv <= 10 ? 'bad' : lv <= 20 ? 'warn' : '';
+    el.battPill.title = r ? 'Environ ' + fmtLeft(lv / r) + ' restantes, consommation de ' + fmt0.format(Math.round(r)) + ' % par heure' : '';
+  }
+
+  // ---------- Mode économie ----------
+  let sleepDismissUntil = 0;
+  function applyEco() {
+    if (S.prefs.eco) document.documentElement.dataset.eco = '1';
+    else delete document.documentElement.dataset.eco;
+  }
+  function setEco(on) {
+    S.prefs.eco = !!on;
+    savePrefs();
+    applyEco();
+    if (el.ecoChk) el.ecoChk.checked = S.prefs.eco;
+    render();
+  }
+  el.sleep.addEventListener('click', () => { sleepDismissUntil = Date.now() + 60000; el.sleep.hidden = true; });
+
   // ---------- Formats ----------
   function fmtTime(ms) {
     const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
@@ -1003,9 +1231,9 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     return Math.floor(m / 60) + '\u00A0h ' + String(m % 60).padStart(2, '0') + '\u00A0min';
   }
   function fmtSlope(p) {
-    const r = Math.round(p * 10) / 10;
+    const r = Math.round(p);
     const sign = r > 0 ? '+' : r < 0 ? '−' : '';
-    return sign + fmt1.format(Math.abs(r)) + '\u202F%';
+    return sign + fmt0.format(Math.abs(r)) + '\u202F%';
   }
   function fmtGain(g) { const v = Math.round(g || 0); return v > 0 ? '+' + fmt0.format(v) : '0'; }
   function fmtDate(ms, lower) {
@@ -1072,6 +1300,15 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     el.startBtn.textContent = S.running ? 'Pause' : (S.elapsedMs > 0 ? 'Reprendre' : 'Démarrer');
     el.finishBtn.disabled = !(S.running || S.elapsedMs > 0);
 
+    renderBatt();
+    const sleepOn = S.prefs.eco && S.running && S.prefs.autoPause && Date.now() - S.lastMovingWall > 20000 && Date.now() > sleepDismissUntil && !el.dlg.open && !el.histDlg.open;
+    if (sleepOn) {
+      el.sleepSpeed.textContent = fmt2.format(S.distance / 1000) + ' km';
+      const lv = battLevel();
+      el.sleepInfo.textContent = 'Temps ' + fmtTime(S.movingMs) + (lv == null ? '' : ' · batterie ' + lv + '\u00A0%');
+    }
+    el.sleep.hidden = !sleepOn;
+
     const sl = currentSlope();
     el.slopePanel.dataset.cat = category(sl.v);
     if (sl.v == null) {
@@ -1080,7 +1317,8 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
       el.slopeSrc.textContent = sl.hint;
       el.roadG.style.transform = 'rotate(0deg)';
     } else {
-      el.slopeLabel.textContent = sl.v >= 1 ? 'Montée' : sl.v <= -1 ? 'Descente' : 'Plat';
+      const rs = Math.round(sl.v);
+      el.slopeLabel.textContent = rs >= 1 ? 'Montée' : rs <= -1 ? 'Descente' : 'Plat';
       el.slope.textContent = fmtSlope(sl.v);
       el.slopeSrc.textContent = sl.src;
       const deg = Math.max(-40, Math.min(40, Math.atan(sl.v / 100) * 180 / Math.PI * 2.5));
@@ -1108,8 +1346,9 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
       if (tickCount % 10 === 0) persist();
       if (tickCount % 20 === 0) saveTrack();
     }
-    render();
+    if (!S.prefs.eco || ++ecoTick % 2 === 0) render();
   }, 500);
+  let ecoTick = 0;
 
   // ---------- Fin de sortie et historique ----------
   async function finishRide() {
@@ -1118,7 +1357,9 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
       start: S.rideStart || Date.now() - S.elapsedMs,
       end: Date.now(),
       distance: S.distance, movingMs: S.movingMs, elapsedMs: S.elapsedMs,
-      maxSpeed: S.maxSpeed, gain: S.gain, altOffset: S.prefs.altOffset || 0
+      maxSpeed: S.maxSpeed, gain: S.gain, altOffset: S.prefs.altOffset || 0,
+      battStart: S.battStart ? Math.round(S.battStart.l * 100) : null, battEnd: battLevel(),
+      battHours: S.battStart ? (Date.now() - S.battStart.t) / 3600e3 : null
     };
     const segments = S.track.segments.filter(s => s.length);
 
@@ -1127,6 +1368,7 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     stopGps();
     S.distance = 0; S.elapsedMs = 0; S.movingMs = 0; S.maxSpeed = 0; S.gain = 0;
     S.rideStart = null; S.track = { segments: [] }; S.needNewSeg = true; S.trackDirty = false;
+    S.battStart = null; B.warned = {};
     persist();
     render();
 
@@ -1240,6 +1482,14 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
         box.append(dt, dd); dl.appendChild(box);
       });
       li.appendChild(dl);
+      if (r.battStart != null && r.battEnd != null && !(r.battEnd > r.battStart)) {
+        const bt = document.createElement('p');
+        bt.className = 'msg';
+        const per = r.battHours > 0.25 ? ' (' + fmt0.format(Math.round((r.battStart - r.battEnd) / r.battHours)) + '\u00A0% par heure)' : '';
+        bt.textContent = 'Batterie\u00A0: ' + r.battStart + '\u00A0% → ' + r.battEnd + '\u00A0%' + per;
+        bt.style.margin = '-4px 0 10px';
+        li.appendChild(bt);
+      }
 
       const actions = document.createElement('div');
       actions.className = 'ride-actions';
@@ -1281,6 +1531,8 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
       startGps();
       S.running = true;
       S.needNewSeg = true;
+      S.lastMovingWall = Date.now();
+      battMark();
       requestWake();
     } else {
       S.running = false;
@@ -1375,7 +1627,9 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
     el.invertChk.checked = !!S.prefs.invert;
     el.wakeChk.checked = !!S.prefs.wake;
     el.autoPauseChk.checked = !!S.prefs.autoPause;
-    if (!calibrating) showCalibState();
+    el.ecoChk.checked = !!S.prefs.eco;
+    el.ecoAutoChk.checked = !!S.prefs.ecoAuto;
+    if (!calibrating && !calibFirst) { showCalibState(); calibButtons(1); }
     showAltState();
     renderDiag();
   }
@@ -1383,13 +1637,19 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
   el.dlg.querySelectorAll('input[name="src"]').forEach(r => r.addEventListener('change', () => {
     S.prefs.source = r.value; savePrefs(); render();
   }));
-  el.invertChk.addEventListener('change', () => { S.prefs.invert = el.invertChk.checked; S.sensorSlope = null; savePrefs(); render(); });
+  el.invertChk.addEventListener('change', () => { S.prefs.invert = el.invertChk.checked; resetSlope(); savePrefs(); render(); });
+  el.ecoChk.addEventListener('change', () => setEco(el.ecoChk.checked));
+  el.ecoAutoChk.addEventListener('change', () => { S.prefs.ecoAuto = el.ecoAutoChk.checked; savePrefs(); });
   el.wakeChk.addEventListener('change', () => {
     S.prefs.wake = el.wakeChk.checked; savePrefs();
     if (!S.prefs.wake) releaseWake(); else if (S.running) requestWake();
   });
   el.autoPauseChk.addEventListener('change', () => { S.prefs.autoPause = el.autoPauseChk.checked; savePrefs(); render(); });
-  el.calibBtn.addEventListener('click', calibrate);
+  el.calibBtn.addEventListener('click', calibStep1);
+  el.calib2Btn.addEventListener('click', calibStep2);
+  el.calibOneBtn.addEventListener('click', () => { if (calibFirst) applyCalib(vunit(calibFirst)); });
+  // Main sur le téléphone : il bouge un peu dans son support, la pente est maintenue un instant
+  document.addEventListener('pointerdown', () => { S.holdUntil = Math.max(S.holdUntil, performance.now() + 1500); }, { passive: true });
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') { persist(); S.trackDirty = true; saveTrack(); }
@@ -1401,12 +1661,17 @@ dialog h2 { margin: 0 0 16px; font-family: var(--num); font-weight: 700; font-si
   window.addEventListener('pagehide', () => { persist(); S.trackDirty = true; saveTrack(); });
 
   // ---------- Démarrage ----------
-  if (!needsMotionPerm) attachMotion();
+  // Les versions récentes de Chrome ont aussi une demande d’autorisation : on écoute le capteur dès le départ,
+  // seul un refus explicite le coupe.
+  attachMotion();
+  applyEco();
+  battInit();
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   loadCurrentTrack();
   if (resumeAfterRestart) {
     S.running = true;
     S.needNewSeg = true;
+    S.lastMovingWall = Date.now();
     startGps();
     requestWake();
     toast('Sortie reprise après la fermeture de l’appli.');
